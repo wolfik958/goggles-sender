@@ -20,6 +20,14 @@ import subprocess
 
 WIDTH, HEIGHT = 1920, 1080
 DEFAULT_DEVICE = '/dev/dri/renderD128'
+# upload + BGRx -> NV12 BT.709 limited range on the GPU
+VAAPI_VF = ('hwupload,scale_vaapi=w=%d:h=%d:format=nv12:out_color_matrix=bt709:out_range=tv:'
+            'out_color_primaries=bt709:out_color_transfer=bt709' % (WIDTH, HEIGHT))
+FRAMINGS = ('annexb', 'nut')
+# NUT on a pipe: no growing index (endless stream). Syncpoints stay at the
+# default ('-syncpoints none' is an experimental feature in ffmpeg); they are
+# small startcode packets before keyframes that the demuxer skips.
+NUT_MUX_OPTS = ['-write_index', '0']
 RC_MODES = ('cbr', 'vbr', 'cqp')
 DEFAULT_RC = 'cbr'
 DEFAULT_VBV_FRAMES = 2
@@ -98,17 +106,22 @@ def probe_rc(ffmpeg='ffmpeg', device=DEFAULT_DEVICE, rc=DEFAULT_RC, qp=None):
 
 def command(ffmpeg='ffmpeg', fps=60, mbit=40, keyframe_s=1, device=DEFAULT_DEVICE,
             input_pix_fmt='bgr0', frames=0, out='pipe:1', loglevel='error',
-            rc=DEFAULT_RC, vbv_frames=DEFAULT_VBV_FRAMES, qp=None):
+            rc=DEFAULT_RC, vbv_frames=DEFAULT_VBV_FRAMES, qp=None, framing='annexb'):
+    """framing: 'annexb' = raw H.264 on stdout (AU end known only at the next
+    AUD); 'nut' = the same packets in NUT frames, which carry their size."""
+    if framing not in FRAMINGS:
+        raise ValueError('framing must be one of %s' % ', '.join(FRAMINGS))
     cmd = [ffmpeg, '-hide_banner', '-nostdin', '-loglevel', loglevel,
            '-init_hw_device', 'vaapi=va:%s' % device, '-filter_hw_device', 'va',
            '-fflags', 'nobuffer', '-probesize', '32', '-analyzeduration', '0',
            '-f', 'rawvideo', '-pix_fmt', input_pix_fmt, '-video_size', '%dx%d' % (WIDTH, HEIGHT),
            '-framerate', str(fps), '-i', 'pipe:0',
-           '-vf', ('hwupload,scale_vaapi=w=%d:h=%d:format=nv12:out_color_matrix=bt709:out_range=tv:'
-                   'out_color_primaries=bt709:out_color_transfer=bt709' % (WIDTH, HEIGHT)),
+           '-vf', VAAPI_VF,
            '-r', str(fps), '-fps_mode', 'cfr', '-an']
     cmd += vaapi_args(fps, mbit, keyframe_s, rc, vbv_frames, qp)
     cmd += ['-flush_packets', '1']
     if frames:
         cmd += ['-frames:v', str(frames)]
+    if framing == 'nut':
+        return cmd + ['-f', 'nut', *NUT_MUX_OPTS, out]
     return cmd + ['-f', 'h264', out]

@@ -32,6 +32,7 @@ import ep_protocol as ep
 from annexb import AccessUnitSplitter, is_idr
 
 import encoder
+from nut import NutDemuxer
 
 WIDTH, HEIGHT = encoder.WIDTH, encoder.HEIGHT
 F_SETPIPE_SZ = 1031
@@ -61,47 +62,37 @@ class FrameClock(threading.Thread):
     counted; the output stream stays CFR because ffmpeg numbers frames itself.
     """
 
-    def __init__(self, capture, stdin, fps, frames, timing):
+    def __init__(self, capture, stdin, fps, frames, timing, on_capture=False):
         super().__init__(daemon=True, name='frame-clock')
         self.capture, self.stdin, self.fps, self.frames = capture, stdin, fps, frames
         self.timing = timing            # Timing: per-frame records go to timing.written
+        self.on_capture = on_capture
         self.stop_evt = threading.Event()
         self.skipped = 0
         self.written = 0
+        self.fills = 0                  # --send-on-capture: re-sent frames
         self.error = None
+        self._last_frame_t = None
+
+    def _write(self, frame, frame_t, tick):
+        t0 = time.monotonic()
+        mv = memoryview(frame)
+        while mv:
+            n = self.stdin.write(mv)
+            mv = mv[n:]
+        t1 = time.monotonic()
+        fresh = frame_t != self._last_frame_t
+        self._last_frame_t = frame_t
+        self.timing.written.append((self.written, tick, t0, t1, t0 - frame_t, fresh))
+        self.written += 1
+        return t0, t1, fresh
 
     def run(self):
-        period = 1.0 / self.fps
-        nxt = time.monotonic()
         try:
-            while not self.stop_evt.is_set():
-                if self.frames and self.written >= self.frames:
-                    break
-                now = time.monotonic()
-                if now < nxt:
-                    time.sleep(nxt - now)
-                if self.capture.error:
-                    self.error = self.capture.error
-                    break
-                frame, frame_t = self.capture.latest()
-                t0 = time.monotonic()
-                mv = memoryview(frame)
-                while mv:
-                    n = self.stdin.write(mv)
-                    mv = mv[n:]
-                t1 = time.monotonic()
-                self.timing.written.append((self.written, nxt, t0, t1, t0 - frame_t))
-                self.written += 1
-                if self.written == 1:
-                    # ffmpeg reads nothing until VAAPI is initialised (~0.3 s);
-                    # start the 60 Hz grid once it has taken the first frame
-                    nxt = t1
-                nxt += period
-                late = time.monotonic() - nxt
-                if late > period:                      # fell behind: drop whole ticks
-                    k = int(late / period)
-                    self.skipped += k
-                    nxt += k * period
+            if self.on_capture:
+                self._run_on_capture()
+            else:
+                self._run_grid()
         except (BrokenPipeError, OSError) as e:
             if not self.stop_evt.is_set():
                 self.error = 'encoder input closed: %s' % e
@@ -110,6 +101,80 @@ class FrameClock(threading.Thread):
                 self.stdin.close()
             except OSError:
                 pass
+
+    def _run_on_capture(self):
+        """Encode each new captured frame the moment it arrives; re-send the
+        last frame only to fill gaps.
+
+        Pacing is a token bucket: fps tokens/s, at most 2 held, 1 per frame,
+        so the average never exceeds fps. A new frame goes out as soon as a
+        token is free (waits only if the screen updates faster than fps). A
+        fill goes out after one period without a write, and only with a full
+        bucket, so a new frame right after a fill still finds a token. Static
+        screen: exactly fps; e.g. a 60 Hz screen at --fps 100: ~90 frames/s,
+        new frames never delayed."""
+        period = 1.0 / self.fps
+        cap = self.capture
+        tokens, refilled = 2.0, time.monotonic()
+        last_write = None
+        seen = -1                                   # frames_in of the last written frame
+        while not self.stop_evt.is_set():
+            if self.frames and self.written >= self.frames:
+                break
+            with cap.cond:
+                while True:
+                    if cap.error:
+                        self.error = cap.error
+                        return
+                    if self.stop_evt.is_set():
+                        return
+                    now = time.monotonic()
+                    tokens = min(2.0, tokens + (now - refilled) * self.fps)
+                    refilled = now
+                    new = cap.frames_in != seen
+                    if new and tokens >= 1.0:
+                        break
+                    if not new and last_write is not None and now - last_write >= period and tokens >= 2.0:
+                        break
+                    if new:
+                        wait = (1.0 - tokens) * period
+                    else:
+                        fill_at = max((last_write or now) + period, now + (2.0 - tokens) * period)
+                        wait = fill_at - now
+                    cap.cond.wait(min(max(wait, 0.0005), period))
+                frame, frame_t, seen_now = cap.frame, cap.frame_t, cap.frames_in
+            tokens -= 1.0
+            t0, _t1, fresh = self._write(frame, frame_t, time.monotonic())
+            if not fresh:
+                self.fills += 1
+            last_write = t0
+            seen = seen_now
+
+    def _run_grid(self):
+        """Default: write the latest frame on a fixed fps grid."""
+        period = 1.0 / self.fps
+        nxt = time.monotonic()
+        while not self.stop_evt.is_set():
+            if self.frames and self.written >= self.frames:
+                break
+            now = time.monotonic()
+            if now < nxt:
+                time.sleep(nxt - now)
+            if self.capture.error:
+                self.error = self.capture.error
+                break
+            frame, frame_t = self.capture.latest()
+            _t0, t1, _fresh = self._write(frame, frame_t, nxt)
+            if self.written == 1:
+                # ffmpeg reads nothing until VAAPI is initialised (~0.3 s);
+                # start the grid once it has taken the first frame
+                nxt = t1
+            nxt += period
+            late = time.monotonic() - nxt
+            if late > period:                      # fell behind: drop whole ticks
+                k = int(late / period)
+                self.skipped += k
+                nxt += k * period
 
 
 def socket_reader(sock, stats, stop, quiet):
@@ -166,6 +231,8 @@ METRICS = (
     'frame_in_to_au_out_ms',    # first input byte -> first AU byte out
     'frame_in_to_sent_ms',      # first input byte -> VIDEO msg on the socket
     'capture_age_ms',           # how old the captured frame was at its tick
+    'capture_to_sent_ms',       # captured frame arrived -> VIDEO msg on the socket
+    'fresh_capture_to_sent_ms',  # same, only frames sent for the first time (new screen content)
 )
 
 
@@ -175,7 +242,8 @@ class Timing:
     Frame k of the input is AU k of the output (AUD on every picture, no
     B-frames, so no reordering). The frame clock appends (k, tick, write_start,
     write_end, age) to `written`; the reader thread records the first byte of
-    each AU in `first_byte`. When AU k is sent, both are popped and turned into
+    each AU in `first_byte` (records also carry `fresh`: first time this
+    captured frame is sent). When AU k is sent, both are popped and turned into
     one sample per metric, so the raw queues only hold the few frames in flight.
 
     `live` keeps the last `window` samples per metric for the 3 s stats line.
@@ -208,9 +276,11 @@ class Timing:
         fb = self._take(self.first_byte, k)
         if rec is None:
             return
-        _, _tick, ws, we, age = rec
+        _, _tick, ws, we, age, fresh = rec
         vals = {'pipe_write_ms': (we - ws) * 1e3, 'frame_in_to_sent_ms': (t_sent - ws) * 1e3,
-                'capture_age_ms': age * 1e3}
+                'capture_age_ms': age * 1e3, 'capture_to_sent_ms': (t_sent - ws + age) * 1e3}
+        if fresh:
+            vals['fresh_capture_to_sent_ms'] = vals['capture_to_sent_ms']
         if fb is not None:
             vals['encode_ms'] = (fb[1] - we) * 1e3
             vals['frame_in_to_au_out_ms'] = (fb[1] - ws) * 1e3
@@ -316,6 +386,7 @@ def run(args):
     rc = getattr(args, 'rc', None) or encoder.DEFAULT_RC
     qp = getattr(args, 'qp', None)
     vbv_frames = getattr(args, 'vbv_frames', None)
+    framing = getattr(args, 'framing', None) or 'annexb'
     source = getattr(args, 'source', 'pipewire')
     source = 'pipewire' if source == 'desktop' else source
     ffmpeg = getattr(args, 'ffmpeg', None) or shutil.which('ffmpeg')
@@ -354,27 +425,35 @@ def run(args):
         sock.sendall(ep.stream_msg(WIDTH, HEIGHT, fps))
         threading.Thread(target=socket_reader, args=(sock, stats, stop, quiet), daemon=True).start()
         cmd = encoder.command(ffmpeg, fps=fps, mbit=mbit, keyframe_s=keyframe_s, device=device,
-                              rc=rc, vbv_frames=vbv_frames, qp=qp)
+                              rc=rc, vbv_frames=vbv_frames, qp=qp, framing=framing)
         if getattr(args, 'verbose', False):
             log(' '.join(cmd))
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 bufsize=0)
         _grow_pipe(proc.stdin)
         _grow_pipe(proc.stdout)
-        clock = FrameClock(cap, proc.stdin, fps, frames, timing)
+        clock = FrameClock(cap, proc.stdin, fps, frames, timing,
+                           on_capture=getattr(args, 'send_on_capture', False))
         clock.start()
-        log('Streaming %dx%d @ %d fps CFR, %s, IDR every %d s (h264_vaapi on %s), filler %s%s'
-            % (WIDTH, HEIGHT, fps, rc_desc, keyframe_s, device, 'kept' if keep_filler else 'stripped',
+        log('Streaming %dx%d @ %d fps CFR, %s, IDR every %d s (h264_vaapi on %s), filler %s, framing %s%s'
+            % (WIDTH, HEIGHT, fps, rc_desc, keyframe_s, device, 'kept' if keep_filler else 'stripped', framing,
                ' [preset %s]' % args.preset if getattr(args, 'preset', None) else ''))
 
         splitter = AccessUnitSplitter()
+        demux = NutDemuxer() if framing == 'nut' else None
         tail = b''
         last = t0
         last_bytes = 0
         while True:
             chunk = proc.stdout.read(1 << 16)
             now = time.monotonic()
-            if not chunk:
+            if demux is not None:
+                # NUT frames carry their size: an AU is complete with its last byte
+                pkts, started = demux.feed(chunk) if chunk else ([], 0)
+                for _ in range(started):
+                    timing.mark_first_byte(now)
+                aus = [p for p, _key in pkts]
+            elif not chunk:
                 aus = splitter.flush()
             else:
                 # first byte of each new access unit (AUD start code) -> encode latency
@@ -455,6 +534,8 @@ def run(args):
                   vbv_frames=vbv_frames if rc != 'cqp' else None,
                   **sizes.summary(),
                   skipped_ticks=clock.skipped if clock else 0,
+                  framing=framing, send_on_capture=bool(clock and clock.on_capture),
+                  fill_frames=clock.fills if clock else 0,
                   source_frames=cap.frames_in,
                   latency_scope='all frames' if timing.full is not None else 'last %d s' % LIVE_WINDOW_S,
                   latency=lat)
@@ -505,6 +586,13 @@ def parse_args(argv=None):
     p.add_argument('--vbv-frames', type=int,
                    help='VBV buffer in frames at --mbit (default %d); caps the IDR size for cbr/vbr'
                    % encoder.DEFAULT_VBV_FRAMES)
+    p.add_argument('--framing', choices=encoder.FRAMINGS, default='annexb',
+                   help='how AUs are read from ffmpeg: annexb (default; an AU is complete only when the '
+                   'next AUD arrives, ~1 frame later) or nut (sized frames: sent as soon as complete). '
+                   'The wire protocol is the same')
+    p.add_argument('--send-on-capture', action='store_true',
+                   help='encode each new captured frame immediately instead of on the next clock tick; '
+                   'the clock only re-sends the last frame to fill gaps (average rate <= --fps)')
     p.add_argument('--quiet', action='store_true')
     p.add_argument('--verbose', action='store_true', help='print the ffmpeg command')
     pre, _ = p.parse_known_args(argv)

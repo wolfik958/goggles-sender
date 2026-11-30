@@ -53,6 +53,10 @@ python3 sender.py --keep-filler
 # (explicit options still override, e.g. --preset goggles --qp 24)
 python3 sender.py --preset goggles
 
+# latency options (off by default; see "Latency options")
+python3 sender.py --preset goggles --framing nut                    # send each AU as soon as it is complete
+python3 sender.py --preset goggles --framing nut --send-on-capture  # also encode new frames on arrival
+
 # rate control (see "IDR pulse and rate-control knobs"; defaults unchanged)
 python3 sender.py --vbv-frames 20                 # CBR with a 20-frame VBV
 python3 sender.py --rc vbr                        # VBR, target/peak --mbit
@@ -228,6 +232,44 @@ Notes:
 - The max values (0.4–0.5 s) come from frame 0 only: ffmpeg reads nothing while VAAPI initialises. The 60 Hz clock restarts after that first frame, so it doesn't cause skipped ticks.
 - `capture_age` in `--stats-json` is how old the captured frame was when the clock sent it. On a static screen this is the time since the last screen change, not a latency.
 - These timings come from the local test receiver; they include no USB/adb or goggles decode time.
+
+## Latency options
+
+Both are off by default, so they can be A/B tested on the goggles. The wire
+protocol is the same.
+
+- `--framing nut`: ffmpeg writes NUT instead of raw Annex-B. With raw Annex-B
+  an AU only counts as complete when the next AU's AUD arrives, about one frame
+  later. NUT frames carry their size, so each AU is sent as soon as its last byte
+  is read. `nut.py` is a small incremental NUT reader. ffmpeg stores the encoder's
+  packets unchanged, so the payload is byte-identical to the Annex-B AU
+  (`test_nut.py` checks this through one encode muxed both ways with `tee`).
+- `--send-on-capture`: each new captured frame is encoded as soon as it
+  arrives, instead of on the next clock tick. The clock only re-sends the last
+  frame to fill gaps. A token bucket (rate `--fps`, at most 2 held) keeps the
+  average at or below `--fps`. Fills need a full bucket, so a new frame right
+  after a fill is never delayed. A static screen still streams at `--fps`.
+
+Measured with `--preset goggles` on the test source, 1500 frames per run, 2 runs
+each, sent to `test_receiver.py`; numbers are ms, p50 / p95 (mean of the two runs).
+`fresh_capture_to_sent` counts only frames sent for the first time: it runs from
+the captured frame's arrival to the VIDEO message on the socket.
+
+| Option | frame_in_to_sent | fresh_capture_to_sent (100 Hz source) | fresh_capture_to_sent (60 Hz source) |
+|---|---|---|---|
+| current (Annex-B, clock grid) | 26.8 / 29.7 | 29.7 / 35.2 | 29.7 / 37.8 |
+| `--framing nut` | 16.5 / 19.7 | 18.6 / 25.2 | 21.0 / 27.6 |
+| `--send-on-capture` | 27.0 / 30.3 | 28.7 / 33.8 | 30.8 / 37.9 |
+| `--framing nut --send-on-capture` | 16.6 / 19.2 | 17.1 / 22.9 | 18.8 / 24.3 |
+
+All four kinds of stream pass `validate_stream.py`. The 60 Hz source
+reproduces a 60 Hz monitor feeding a 100 fps stream. The remaining ~17 ms is
+roughly 6–7 ms writing the 8 MB BGRx frame into ffmpeg's stdin plus ~10 ms
+upload, convert and encode.
+
+`h264vui.py` (with `test_h264vui.py`) sets VUI colour signalling in an SPS,
+byte-identical to ffmpeg's `h264_metadata` filter. It is for an encoder that does
+not write it (vah264enc), and is not used by the ffmpeg path.
 
 ## Memory
 
