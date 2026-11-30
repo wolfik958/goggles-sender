@@ -17,14 +17,15 @@ Port of third_party/eyepiece-pc/eyepiece_pc.py (AGPL-3.0-or-later).
 import argparse
 import fcntl
 import json
+import re
 import shutil
 import signal
 import socket
-import statistics
 import subprocess
 import sys
 import threading
 import time
+from collections import deque
 
 import _ref  # noqa: F401  (puts the reference modules on sys.path)
 import ep_protocol as ep
@@ -35,6 +36,10 @@ import encoder
 WIDTH, HEIGHT = encoder.WIDTH, encoder.HEIGHT
 F_SETPIPE_SZ = 1031
 AUD_START = b'\x00\x00\x01\x09'      # also matches the tail of a 4-byte start code
+START_CODE = re.compile(rb'\x00\x00\x00\x01|\x00\x00\x01')
+FILLER_START = b'\x00\x01\x0c'       # start code tail + filler NAL header (ref_idc 0, type 12)
+NAL_FILLER = 12
+LIVE_WINDOW_S = 10                   # seconds of samples behind the live 3 s stats line
 
 
 def log(*a):
@@ -59,7 +64,7 @@ class FrameClock(threading.Thread):
     def __init__(self, capture, stdin, fps, frames, timing):
         super().__init__(daemon=True, name='frame-clock')
         self.capture, self.stdin, self.fps, self.frames = capture, stdin, fps, frames
-        self.timing = timing            # shared dict of per-frame lists
+        self.timing = timing            # Timing: per-frame records go to timing.written
         self.stop_evt = threading.Event()
         self.skipped = 0
         self.written = 0
@@ -85,10 +90,7 @@ class FrameClock(threading.Thread):
                     n = self.stdin.write(mv)
                     mv = mv[n:]
                 t1 = time.monotonic()
-                self.timing['tick'].append(nxt)
-                self.timing['write_start'].append(t0)
-                self.timing['write_end'].append(t1)
-                self.timing['age'].append(t0 - frame_t)
+                self.timing.written.append((self.written, nxt, t0, t1, t0 - frame_t))
                 self.written += 1
                 if self.written == 1:
                     # ffmpeg reads nothing until VAAPI is initialised (~0.3 s);
@@ -140,35 +142,100 @@ def socket_reader(sock, stats, stop, quiet):
     stop.set()
 
 
-def pct(xs, p):
-    if not xs:
-        return float('nan')
+def strip_filler(au):
+    """Drop CBR filler NALs (type 12) from an Annex-B access unit.
+
+    Every other NAL is kept byte for byte and in order, so the AUD stays first.
+    Returns (au, filler_bytes_removed)."""
+    if FILLER_START not in au:
+        return au, 0
+    ms = list(START_CODE.finditer(au))
+    keep = [au[:ms[0].start()]] if ms and ms[0].start() else []
+    for i, m in enumerate(ms):
+        end = ms[i + 1].start() if i + 1 < len(ms) else len(au)
+        if m.end() < len(au) and au[m.end()] & 0x1F == NAL_FILLER:
+            continue
+        keep.append(au[m.start():end])
+    out = b''.join(keep)
+    return out, len(au) - len(out)
+
+
+METRICS = (
+    'pipe_write_ms',            # 8 MB BGRx frame into ffmpeg's stdin
+    'encode_ms',                # last input byte written -> first AU byte out
+    'frame_in_to_au_out_ms',    # first input byte -> first AU byte out
+    'frame_in_to_sent_ms',      # first input byte -> VIDEO msg on the socket
+    'capture_age_ms',           # how old the captured frame was at its tick
+)
+
+
+class Timing:
+    """Per-frame latency samples with bounded memory.
+
+    Frame k of the input is AU k of the output (AUD on every picture, no
+    B-frames, so no reordering). The frame clock appends (k, tick, write_start,
+    write_end, age) to `written`; the reader thread records the first byte of
+    each AU in `first_byte`. When AU k is sent, both are popped and turned into
+    one sample per metric, so the raw queues only hold the few frames in flight.
+
+    `live` keeps the last `window` samples per metric for the 3 s stats line.
+    `full` keeps every sample, and exists only when keep_full (--stats-json).
+    """
+
+    def __init__(self, window, keep_full):
+        self.written = deque(maxlen=window)       # clock thread -> reader thread
+        self.first_byte = deque(maxlen=window)    # (au index, t)
+        self.n_first_byte = 0
+        self.live = {m: deque(maxlen=window) for m in METRICS}
+        self.full = {m: [] for m in METRICS} if keep_full else None
+
+    def mark_first_byte(self, t):
+        self.first_byte.append((self.n_first_byte, t))
+        self.n_first_byte += 1
+
+    @staticmethod
+    def _take(q, k):
+        while q and q[0][0] < k:
+            q.popleft()
+        return q.popleft() if q and q[0][0] == k else None
+
+    def frame(self, k):
+        """Pop the clock record of frame k, or None if it is missing."""
+        return self._take(self.written, k)
+
+    def sent(self, k, rec, t_sent):
+        """Record the samples of AU k (rec = its clock record) sent at t_sent."""
+        fb = self._take(self.first_byte, k)
+        if rec is None:
+            return
+        _, _tick, ws, we, age = rec
+        vals = {'pipe_write_ms': (we - ws) * 1e3, 'frame_in_to_sent_ms': (t_sent - ws) * 1e3,
+                'capture_age_ms': age * 1e3}
+        if fb is not None:
+            vals['encode_ms'] = (fb[1] - we) * 1e3
+            vals['frame_in_to_au_out_ms'] = (fb[1] - ws) * 1e3
+        for m, v in vals.items():
+            self.live[m].append(v)
+            if self.full is not None:
+                self.full[m].append(v)
+
+
+def summarize(xs):
+    """n / mean / p50 / p95 / p99 / max in ms; one sort per metric."""
     xs = sorted(xs)
-    return xs[min(len(xs) - 1, int(round(p / 100 * (len(xs) - 1))))]
+    n = len(xs)
+    if not n:
+        nan = float('nan')
+        return dict(n=0, mean=None, p50=nan, p95=nan, p99=nan, max=None)
+
+    def pct(p):
+        return round(xs[min(n - 1, int(round(p / 100 * (n - 1))))], 2)
+    return dict(n=n, mean=round(sum(xs) / n, 2), p50=pct(50), p95=pct(95), p99=pct(99), max=round(xs[-1], 2))
 
 
-def latency_summary(t):
-    """Per-frame latencies in ms. Frame k of the input is AU k of the output
-    (AUD on every picture, no B-frames, so no reordering)."""
-    n = min(len(t['write_start']), len(t['first_byte']))
-    enc = [(t['first_byte'][k] - t['write_end'][k]) * 1e3 for k in range(n)]
-    tot = [(t['first_byte'][k] - t['write_start'][k]) * 1e3 for k in range(n)]
-    m = min(len(t['write_start']), len(t['sent']))
-    snd = [(t['sent'][k] - t['write_start'][k]) * 1e3 for k in range(m)]
-    pipe = [(t['write_end'][k] - t['write_start'][k]) * 1e3 for k in range(len(t['write_end']))]
-    age = [a * 1e3 for a in t['age']]
-
-    def s(xs):
-        return dict(n=len(xs), mean=round(statistics.fmean(xs), 2) if xs else None,
-                    p50=round(pct(xs, 50), 2), p95=round(pct(xs, 95), 2), p99=round(pct(xs, 99), 2),
-                    max=round(max(xs), 2) if xs else None)
-    return {
-        'pipe_write_ms': s(pipe),             # 8 MB BGRx frame into ffmpeg's stdin
-        'encode_ms': s(enc),                  # last input byte written -> first AU byte out
-        'frame_in_to_au_out_ms': s(tot),      # first input byte -> first AU byte out
-        'frame_in_to_sent_ms': s(snd),        # first input byte -> VIDEO msg on the socket
-        'capture_age_ms': s(age),             # how old the captured frame was at its tick
-    }
+def latency_summary(samples, metrics=METRICS):
+    """samples: Timing.live (last LIVE_WINDOW_S seconds) or Timing.full."""
+    return {m: summarize(samples[m]) for m in metrics}
 
 
 def run(args):
@@ -178,6 +245,8 @@ def run(args):
     keyframe_s = getattr(args, 'keyframe_seconds', 1)
     frames = getattr(args, 'frames', 0)
     quiet = getattr(args, 'quiet', False)
+    keep_filler = getattr(args, 'keep_filler', False)
+    stats_path = getattr(args, 'stats_json', None)
     source = getattr(args, 'source', 'pipewire')
     source = 'pipewire' if source == 'desktop' else source
     ffmpeg = getattr(args, 'ffmpeg', None) or shutil.which('ffmpeg')
@@ -201,8 +270,10 @@ def run(args):
     sock = socket.create_connection((args.host, args.port), timeout=10)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sock.settimeout(None)
-    stats = dict(sent=0, keys=0, bytes=0, shown=0, dropped=0, decode_us=0, info=None, pose=None, lost=False)
-    timing = dict(tick=[], write_start=[], write_end=[], age=[], first_byte=[], sent=[])
+    stats = dict(sent=0, keys=0, bytes=0, filler_bytes=0, shown=0, dropped=0, decode_us=0, info=None, pose=None,
+                 lost=False)
+    timing = Timing(window=fps * LIVE_WINDOW_S, keep_full=bool(stats_path))
+    first_sent = last_sent = None
     stop = threading.Event()
     proc = clock = None
     t0 = time.monotonic()
@@ -218,8 +289,8 @@ def run(args):
         _grow_pipe(proc.stdout)
         clock = FrameClock(cap, proc.stdin, fps, frames, timing)
         clock.start()
-        log('Streaming %dx%d @ %d fps CFR, %d Mbit/s CBR, IDR every %d s (h264_vaapi on %s)'
-            % (WIDTH, HEIGHT, fps, mbit, keyframe_s, device))
+        log('Streaming %dx%d @ %d fps CFR, %d Mbit/s CBR, IDR every %d s (h264_vaapi on %s), filler %s'
+            % (WIDTH, HEIGHT, fps, mbit, keyframe_s, device, 'kept' if keep_filler else 'stripped'))
 
         splitter = AccessUnitSplitter()
         tail = b''
@@ -236,27 +307,34 @@ def run(args):
                 i = buf.find(AUD_START)
                 while i >= 0:
                     if i + len(AUD_START) > len(tail):
-                        timing['first_byte'].append(now)
+                        timing.mark_first_byte(now)
                     i = buf.find(AUD_START, i + 1)
                 tail = buf[-(len(AUD_START) - 1):]
                 aus = splitter.feed(chunk)
             for au in aus:
                 key = is_idr(au)
                 k = stats['sent']
-                pts = timing['tick'][k] if k < len(timing['tick']) else now
+                rec = timing.frame(k)
+                pts = rec[1] if rec else now
+                if not keep_filler:
+                    au, removed = strip_filler(au)
+                    stats['filler_bytes'] += removed
                 sock.sendall(ep.video_msg(au, int(pts * 1e6), key))
-                timing['sent'].append(time.monotonic())
+                last_sent = time.monotonic()
+                if first_sent is None:
+                    first_sent = last_sent
+                timing.sent(k, rec, last_sent)
                 stats['sent'] += 1
                 stats['keys'] += key
                 stats['bytes'] += len(au)
             if not chunk or stop.is_set():
                 break
             if now - last >= 3 and not quiet:
-                lat = latency_summary(timing)
+                enc = latency_summary(timing.live, ('encode_ms',))['encode_ms']
                 log('sent %5d | %5.1f fps | %5.1f Mbit/s | keys %d | encode p50 %.1f ms p95 %.1f ms | '
                     'skipped ticks %d | shown %d'
                     % (stats['sent'], stats['sent'] / (now - t0), (stats['bytes'] - last_bytes) * 8 / (now - last) / 1e6,
-                       stats['keys'], lat['encode_ms']['p50'], lat['encode_ms']['p95'], clock.skipped, stats['shown']))
+                       stats['keys'], enc['p50'], enc['p95'], clock.skipped, stats['shown']))
                 last, last_bytes = now, stats['bytes']
     except KeyboardInterrupt:
         pass
@@ -289,22 +367,25 @@ def run(args):
         log('ffmpeg: ' + err[-800:])
     if clock and clock.error:
         log('capture/encoder: ' + clock.error)
-    lat = latency_summary(timing)
-    ts = timing['sent']
-    span = ts[-1] - ts[0] if len(ts) > 1 else 0
+    # whole run with --stats-json, otherwise the last LIVE_WINDOW_S seconds
+    lat = latency_summary(timing.full if timing.full is not None else timing.live)
+    span = last_sent - first_sent if first_sent is not None else 0
     result = dict(sent=stats['sent'], keys=stats['keys'], shown=stats['shown'], seconds=round(seconds, 2),
-                  fps=round((len(ts) - 1) / span, 2) if span else 0,     # steady state, excludes VAAPI start-up
+                  fps=round((stats['sent'] - 1) / span, 2) if span else 0,   # steady state, excludes VAAPI start-up
                   mbit_avg=round(stats['bytes'] * 8 / seconds / 1e6, 2) if seconds else 0,
+                  filler_stripped=not keep_filler,
+                  filler_mbit_avg=round(stats['filler_bytes'] * 8 / seconds / 1e6, 2) if seconds else 0,
                   skipped_ticks=clock.skipped if clock else 0,
-                  source_frames=cap.frames_in, latency=lat)
+                  source_frames=cap.frames_in,
+                  latency_scope='all frames' if timing.full is not None else 'last %d s' % LIVE_WINDOW_S,
+                  latency=lat)
     if not quiet:
         log('done: %s' % json.dumps({k: v for k, v in result.items() if k != 'latency'}))
         for k, v in lat.items():
             log('  %-22s p50 %6.2f  p95 %6.2f  p99 %6.2f  max %6.2f  (n=%d)'
                 % (k, v['p50'], v['p95'], v['p99'], v['max'] or 0, v['n']))
-    path = getattr(args, 'stats_json', None)
-    if path:
-        with open(path, 'w') as f:
+    if stats_path:
+        with open(stats_path, 'w') as f:
             json.dump(result, f, indent=1)
     return result
 
@@ -321,7 +402,10 @@ def parse_args(argv=None):
     p.add_argument('--device', default=encoder.DEFAULT_DEVICE, help='VAAPI render node')
     p.add_argument('--ffmpeg')
     p.add_argument('--pick-screen', action='store_true', help='ignore the saved portal choice')
-    p.add_argument('--stats-json', help='write throughput + latency summary here')
+    p.add_argument('--stats-json', help='write throughput + latency summary here (keeps per-frame '
+                   'latency history for the whole run; without it only the last %d s are kept)' % LIVE_WINDOW_S)
+    p.add_argument('--keep-filler', action='store_true',
+                   help='send CBR filler NALs (type 12) instead of stripping them')
     p.add_argument('--quiet', action='store_true')
     p.add_argument('--verbose', action='store_true', help='print the ffmpeg command')
     return p.parse_args(argv)
