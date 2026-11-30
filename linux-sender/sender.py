@@ -238,6 +238,72 @@ def latency_summary(samples, metrics=METRICS):
     return {m: summarize(samples[m]) for m in metrics}
 
 
+def check_rc(ffmpeg, device, fps, mbit, rc, qp, vbv_frames):
+    """Validate the rate-control options; returns a description for the log.
+
+    Non-default modes are probed with a one-frame encode first, so a mode the
+    driver lacks fails here with its list of supported modes, not mid-stream."""
+    if rc not in encoder.RC_MODES:
+        raise SystemExit('--rc must be one of: %s' % ', '.join(encoder.RC_MODES))
+    if rc == 'cqp':
+        if qp is None:
+            raise SystemExit('--rc cqp needs --qp N (1..51; lower = higher quality, bigger frames)')
+        if not 1 <= qp <= 51:
+            raise SystemExit('--qp must be 1..51')
+        if vbv_frames is not None:
+            log('note: --vbv-frames has no effect with --rc cqp')
+    elif qp is not None:
+        raise SystemExit('--qp only applies to --rc cqp')
+    if vbv_frames is not None and vbv_frames < 1:
+        raise SystemExit('--vbv-frames must be >= 1')
+    if rc != encoder.DEFAULT_RC:
+        why = encoder.probe_rc(ffmpeg, device, rc, qp)
+        if why:
+            raise SystemExit('--rc %s is not usable with h264_vaapi on %s: %s' % (rc, device, why))
+    if rc == 'cqp':
+        return 'CQP qp %d (no bitrate cap)' % qp
+    v = vbv_frames or encoder.DEFAULT_VBV_FRAMES
+    return '%d Mbit/s %s, VBV %d frames = %.0f KB' % (mbit, rc.upper(), v, encoder.vbv_bits(fps, mbit, v) / 8000)
+
+
+class AUSizes:
+    """Sizes of the AUs as sent (after filler stripping, unless --keep-filler).
+
+    The 3 s line shows every IDR in the interval and the mean P-frame size;
+    the run totals give the max AU and the IDR / P means."""
+
+    def __init__(self):
+        self.interval_idr, self.interval_p_bytes, self.interval_p_n = [], 0, 0
+        self.max_au = self.max_idr = self.max_p = 0
+        self.idr_bytes = self.idr_n = self.p_bytes = self.p_n = 0
+
+    def add(self, size, key):
+        self.max_au = max(self.max_au, size)
+        if key:
+            self.interval_idr.append(size)
+            self.max_idr = max(self.max_idr, size)
+            self.idr_bytes += size
+            self.idr_n += 1
+        else:
+            self.interval_p_bytes += size
+            self.interval_p_n += 1
+            self.max_p = max(self.max_p, size)
+            self.p_bytes += size
+            self.p_n += 1
+
+    def interval_line(self):
+        idr = ' '.join('%.0f' % (b / 1000) for b in self.interval_idr) or '-'
+        p = '%.1f' % (self.interval_p_bytes / self.interval_p_n / 1000) if self.interval_p_n else '-'
+        self.interval_idr, self.interval_p_bytes, self.interval_p_n = [], 0, 0
+        return 'IDR KB %s | P avg %s KB' % (idr, p)
+
+    def summary(self):
+        kb = lambda b: round(b / 1000, 1)
+        return dict(max_au_kb=kb(self.max_au), max_idr_kb=kb(self.max_idr), max_p_kb=kb(self.max_p),
+                    mean_idr_kb=kb(self.idr_bytes / self.idr_n) if self.idr_n else None,
+                    mean_p_kb=kb(self.p_bytes / self.p_n) if self.p_n else None)
+
+
 def run(args):
     """Stream until --frames are sent or Ctrl-C. Returns a stats dict (selftest API)."""
     fps = getattr(args, 'fps', 0) or 60
@@ -247,12 +313,18 @@ def run(args):
     quiet = getattr(args, 'quiet', False)
     keep_filler = getattr(args, 'keep_filler', False)
     stats_path = getattr(args, 'stats_json', None)
+    rc = getattr(args, 'rc', None) or encoder.DEFAULT_RC
+    qp = getattr(args, 'qp', None)
+    vbv_frames = getattr(args, 'vbv_frames', None)
     source = getattr(args, 'source', 'pipewire')
     source = 'pipewire' if source == 'desktop' else source
     ffmpeg = getattr(args, 'ffmpeg', None) or shutil.which('ffmpeg')
     device = getattr(args, 'device', None) or encoder.DEFAULT_DEVICE
     if not ffmpeg:
         raise SystemExit('ffmpeg not found')
+    rc_desc = check_rc(ffmpeg, device, fps, mbit, rc, qp, vbv_frames)
+    if vbv_frames is None:
+        vbv_frames = encoder.DEFAULT_VBV_FRAMES
 
     from capture import Capture
     portal = None
@@ -273,6 +345,7 @@ def run(args):
     stats = dict(sent=0, keys=0, bytes=0, filler_bytes=0, shown=0, dropped=0, decode_us=0, info=None, pose=None,
                  lost=False)
     timing = Timing(window=fps * LIVE_WINDOW_S, keep_full=bool(stats_path))
+    sizes = AUSizes()
     first_sent = last_sent = None
     stop = threading.Event()
     proc = clock = None
@@ -280,7 +353,8 @@ def run(args):
     try:
         sock.sendall(ep.stream_msg(WIDTH, HEIGHT, fps))
         threading.Thread(target=socket_reader, args=(sock, stats, stop, quiet), daemon=True).start()
-        cmd = encoder.command(ffmpeg, fps=fps, mbit=mbit, keyframe_s=keyframe_s, device=device)
+        cmd = encoder.command(ffmpeg, fps=fps, mbit=mbit, keyframe_s=keyframe_s, device=device,
+                              rc=rc, vbv_frames=vbv_frames, qp=qp)
         if getattr(args, 'verbose', False):
             log(' '.join(cmd))
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -289,8 +363,8 @@ def run(args):
         _grow_pipe(proc.stdout)
         clock = FrameClock(cap, proc.stdin, fps, frames, timing)
         clock.start()
-        log('Streaming %dx%d @ %d fps CFR, %d Mbit/s CBR, IDR every %d s (h264_vaapi on %s), filler %s'
-            % (WIDTH, HEIGHT, fps, mbit, keyframe_s, device, 'kept' if keep_filler else 'stripped'))
+        log('Streaming %dx%d @ %d fps CFR, %s, IDR every %d s (h264_vaapi on %s), filler %s'
+            % (WIDTH, HEIGHT, fps, rc_desc, keyframe_s, device, 'kept' if keep_filler else 'stripped'))
 
         splitter = AccessUnitSplitter()
         tail = b''
@@ -327,14 +401,15 @@ def run(args):
                 stats['sent'] += 1
                 stats['keys'] += key
                 stats['bytes'] += len(au)
+                sizes.add(len(au), key)
             if not chunk or stop.is_set():
                 break
             if now - last >= 3 and not quiet:
                 enc = latency_summary(timing.live, ('encode_ms',))['encode_ms']
-                log('sent %5d | %5.1f fps | %5.1f Mbit/s | keys %d | encode p50 %.1f ms p95 %.1f ms | '
+                log('sent %5d | %5.1f fps | %5.1f Mbit/s | keys %d | %s | encode p50 %.1f ms p95 %.1f ms | '
                     'skipped ticks %d | shown %d'
                     % (stats['sent'], stats['sent'] / (now - t0), (stats['bytes'] - last_bytes) * 8 / (now - last) / 1e6,
-                       stats['keys'], enc['p50'], enc['p95'], clock.skipped, stats['shown']))
+                       stats['keys'], sizes.interval_line(), enc['p50'], enc['p95'], clock.skipped, stats['shown']))
                 last, last_bytes = now, stats['bytes']
     except KeyboardInterrupt:
         pass
@@ -375,12 +450,18 @@ def run(args):
                   mbit_avg=round(stats['bytes'] * 8 / seconds / 1e6, 2) if seconds else 0,
                   filler_stripped=not keep_filler,
                   filler_mbit_avg=round(stats['filler_bytes'] * 8 / seconds / 1e6, 2) if seconds else 0,
+                  rc=rc, qp=qp if rc == 'cqp' else None,
+                  vbv_frames=vbv_frames if rc != 'cqp' else None,
+                  **sizes.summary(),
                   skipped_ticks=clock.skipped if clock else 0,
                   source_frames=cap.frames_in,
                   latency_scope='all frames' if timing.full is not None else 'last %d s' % LIVE_WINDOW_S,
                   latency=lat)
     if not quiet:
         log('done: %s' % json.dumps({k: v for k, v in result.items() if k != 'latency'}))
+        log('  AU sizes as sent: max %s KB | IDR mean %s max %s KB | P mean %s max %s KB'
+            % (result['max_au_kb'], result['mean_idr_kb'], result['max_idr_kb'],
+               result['mean_p_kb'], result['max_p_kb']))
         for k, v in lat.items():
             log('  %-22s p50 %6.2f  p95 %6.2f  p99 %6.2f  max %6.2f  (n=%d)'
                 % (k, v['p50'], v['p95'], v['p99'], v['max'] or 0, v['n']))
@@ -406,6 +487,12 @@ def parse_args(argv=None):
                    'latency history for the whole run; without it only the last %d s are kept)' % LIVE_WINDOW_S)
     p.add_argument('--keep-filler', action='store_true',
                    help='send CBR filler NALs (type 12) instead of stripping them')
+    p.add_argument('--rc', choices=encoder.RC_MODES, default=encoder.DEFAULT_RC,
+                   help='rate control: cbr (default), vbr (target/peak --mbit), cqp (fixed --qp)')
+    p.add_argument('--qp', type=int, help='QP for --rc cqp (1..51, applies to IDR and P frames)')
+    p.add_argument('--vbv-frames', type=int,
+                   help='VBV buffer in frames at --mbit (default %d); caps the IDR size for cbr/vbr'
+                   % encoder.DEFAULT_VBV_FRAMES)
     p.add_argument('--quiet', action='store_true')
     p.add_argument('--verbose', action='store_true', help='print the ffmpeg command')
     return p.parse_args(argv)

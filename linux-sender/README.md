@@ -48,11 +48,18 @@ python3 sender.py --mbit 40 --keyframe-seconds 1 --frames 600 --stats-json lat.j
 
 # send the encoder's CBR filler NALs too (stripped by default)
 python3 sender.py --keep-filler
+
+# rate control (see "IDR pulse and rate-control knobs"; defaults unchanged)
+python3 sender.py --vbv-frames 20                 # CBR with a 20-frame VBV
+python3 sender.py --rc vbr                        # VBR, target/peak --mbit
+python3 sender.py --rc cqp --qp 24                # fixed QP, no bitrate cap
 ```
 
 Stop with Ctrl-C. Every 3 s the sender prints frames sent, rate, Mbit/s,
-keyframes, encode latency p50/p95, skipped clock ticks and receiver-acknowledged frames.
-The p50/p95 there cover the last 10 s.
+keyframes, the size of each IDR sent in those 3 s and the mean P-frame size (KB,
+as sent), encode latency p50/p95, skipped clock ticks and receiver-acknowledged
+frames. The p50/p95 there cover the last 10 s. The end-of-run summary adds the
+max AU size and IDR/P means and maxima (`max_au_kb` etc. in `--stats-json`).
 
 Per-frame timing memory is bounded: the live stats keep only the last 10 s
 of samples (`deque(maxlen=fps*10)`). The full per-frame history for the whole
@@ -84,7 +91,7 @@ These match the reference sender's `_encoder_args()`. They are set in
 | single slice | `-slices 1` |
 | AUD on every picture | `-aud 1` |
 | ~1 s IDR GOP | `-g 60 -idr_interval 0 -force_key_frames expr:not(mod(n,60))`; every IDR AU = AUD, SPS, PPS, IDR |
-| CBR | `-rc_mode CBR -b:v 40M -maxrate 40M -bufsize 2 frames` (reference formula) |
+| CBR (default) | `-rc_mode CBR -b:v 40M -maxrate 40M -bufsize 2 frames` (reference formula); `--rc`, `--qp`, `--vbv-frames` change it, see below |
 | High@5.1 | as the reference |
 | Annex-B | `-f h264 pipe:1`, `-flush_packets 1` |
 | low latency | `-async_depth 1`, `-sei 0` |
@@ -110,6 +117,50 @@ Both runs had similar screen activity (262 and 248 captured frames of 1200).
 A busy picture needs few filler bytes: on the moving test pattern only
 0.23 Mbit/s was filler.
 
+## IDR pulse and rate-control knobs
+
+On the goggles at 100 fps the picture visibly "pulses" once per GOP. With
+`--keyframe-seconds 5` the pulse comes every 5 s, so it follows the IDR.
+
+The likely cause is the VBV. It is 2 frames at the target rate, so at
+40 Mbit/s and 100 fps it is 100 KB, and no picture can be bigger than that. An
+IDR codes the whole picture without references, so it needs several times
+more bits than a P-frame. Capped at ~100 KB, it gets a coarse QP and looks soft,
+and the following P-frames then spend bits sharpening it back up. The result is
+a blur-then-sharpen cycle every IDR.
+
+The knobs are listed below. None changes the default stream (CBR, VBV 2 frames,
+IDR every 1 s, 40 Mbit/s). Pick values from measurements on the goggles.
+
+| Option | Effect on the pulse | Cost |
+|---|---|---|
+| `--vbv-frames N` (default 2) | IDR may use up to N frames' worth of bits: 100 KB × N/2 at 40 Mbit/s, 100 fps | a big IDR takes longer to send, so there's a latency spike at each IDR |
+| `--keyframe-seconds N` (default 1) | pulse every N s instead of every second | slower recovery after a lost or corrupt frame, and a decoder that joins late waits up to N s |
+| `--mbit N` (default 40) | raises the VBV cap (it scales with the bitrate) and every frame's budget | more bandwidth over USB/adb |
+| `--rc vbr` | target and peak `--mbit`, same VBV; no filler padding | IDR size is still capped by the VBV, so combine it with `--vbv-frames` |
+| `--rc cqp --qp N` | the same QP for IDR and P-frames, so the IDR is as sharp as the rest | no bitrate cap: frame sizes and Mbit/s follow the content, and `--mbit` and `--vbv-frames` do not apply |
+
+The rc modes come from the driver. radeonsi on this Renoir iGPU supports CQP,
+CBR and VBR for H.264. ICQ, QVBR and AVBR are rejected. For non-default `--rc`
+values the sender runs a one-frame probe encode first (~0.3 s). If the driver
+lacks the mode, the sender exits with the driver's list of supported modes,
+instead of failing mid-stream. `--qp` is required with `--rc cqp` (1..51; lower
+means sharper and bigger) and rejected otherwise.
+
+All the stream constraints above hold in every mode: AUD on every picture,
+refs=1, no B-frames, single slice, fixed IDR GOP. Only the rate-control options
+change. Each was checked with `validate_stream.py`. The test-source captures are
+400 frames at 100 fps with IDR every 1 s, sent to `test_receiver.py`. Sizes are
+as sent, with filler stripped. The moving test pattern makes every P-frame big,
+so on a real desktop the gap between IDR and P sizes is much larger:
+
+| Capture | validate_stream | IDR mean / max KB | P mean KB | max AU KB | Mbit/s |
+|---|---|---|---|---|---|
+| default (CBR, VBV 2 = 100 KB) | PASS | 67 / 80 | 48 | 103 | 33 |
+| `--vbv-frames 20` (VBV 1000 KB) | PASS | 104 / 166 | 49 | 166 | 36 |
+| `--rc vbr` | PASS | 72 / 75 | 48 | 86 | 34 |
+| `--rc cqp --qp 24` | PASS | 108 / 110 | 70 | 110 | 49 |
+
 ## Validation
 
 | Check | Result |
@@ -119,6 +170,7 @@ A busy picture needs few filler bytes: on the moving test pattern only
 | `validate_stream.py` on real PipeWire screen stream, filler stripped (1200 AUs) | **PASS**, 0 AUs with filler |
 | `validate_stream.py` on test-source stream, `--keep-filler` (600 AUs) | **PASS**, 66 AUs with filler, all at the AU end |
 | `validate_stream.py` on `selftest.h264` (300 AUs) | **PASS** |
+| `validate_stream.py --gop 100 --fps 100` on 100 fps test-source streams (400 AUs each): default, `--vbv-frames 20`, `--rc vbr`, `--rc cqp --qp 24` | **PASS** ×4 |
 | `test_receiver.py` summaries (all runs above + 10 min run) | STREAM first, 0 key-flag mismatches, 0 AUs without AUD, IDR gap always 60 |
 | 10 min test-source run (36000 frames) | 36000/36000 sent and received, 600 IDR, sender RSS flat (see Memory) |
 | validator negative controls | stream without `-aud`: 8 failures; 4 slices / 30-frame GOP / level 4.2: 6 failures |
