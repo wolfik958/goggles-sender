@@ -49,6 +49,10 @@ python3 sender.py --mbit 40 --keyframe-seconds 1 --frames 600 --stats-json lat.j
 # send the encoder's CBR filler NALs too (stripped by default)
 python3 sender.py --keep-filler
 
+# settings picked on the real goggles: --fps 100 --rc cqp --qp 22 --keyframe-seconds 3
+# (explicit options still override, e.g. --preset goggles --qp 24)
+python3 sender.py --preset goggles
+
 # rate control (see "IDR pulse and rate-control knobs"; defaults unchanged)
 python3 sender.py --vbv-frames 20                 # CBR with a 20-frame VBV
 python3 sender.py --rc vbr                        # VBR, target/peak --mbit

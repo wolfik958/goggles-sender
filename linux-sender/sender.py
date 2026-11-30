@@ -363,8 +363,9 @@ def run(args):
         _grow_pipe(proc.stdout)
         clock = FrameClock(cap, proc.stdin, fps, frames, timing)
         clock.start()
-        log('Streaming %dx%d @ %d fps CFR, %s, IDR every %d s (h264_vaapi on %s), filler %s'
-            % (WIDTH, HEIGHT, fps, rc_desc, keyframe_s, device, 'kept' if keep_filler else 'stripped'))
+        log('Streaming %dx%d @ %d fps CFR, %s, IDR every %d s (h264_vaapi on %s), filler %s%s'
+            % (WIDTH, HEIGHT, fps, rc_desc, keyframe_s, device, 'kept' if keep_filler else 'stripped',
+               ' [preset %s]' % args.preset if getattr(args, 'preset', None) else ''))
 
         splitter = AccessUnitSplitter()
         tail = b''
@@ -471,8 +472,19 @@ def run(args):
     return result
 
 
+PRESETS = {
+    # chosen on the real goggles: 100 fps is smoother than 60; fixed QP avoids
+    # the VBV-starved IDR pulse; IDR every 3 s
+    'goggles': dict(fps=100, rc='cqp', qp=22, keyframe_seconds=3),
+}
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description='Stream the GNOME desktop to the Eyepiece receiver.')
+    p.add_argument('--preset', choices=sorted(PRESETS),
+                   help='set several defaults at once; explicit options still override. '
+                   + '; '.join('%s = %s' % (k, ' '.join('--%s %s' % (o.replace('_', '-'), v) for o, v in d.items()))
+                               for k, d in PRESETS.items()))
     p.add_argument('--host', default='127.0.0.1')
     p.add_argument('--port', type=int, default=ep.EP_PORT)
     p.add_argument('--source', choices=('pipewire', 'desktop', 'test'), default='pipewire')
@@ -495,6 +507,9 @@ def parse_args(argv=None):
                    % encoder.DEFAULT_VBV_FRAMES)
     p.add_argument('--quiet', action='store_true')
     p.add_argument('--verbose', action='store_true', help='print the ffmpeg command')
+    pre, _ = p.parse_known_args(argv)
+    if pre.preset:
+        p.set_defaults(**PRESETS[pre.preset])  # defaults only: explicit flags win
     return p.parse_args(argv)
 
 
