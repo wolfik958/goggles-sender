@@ -1,0 +1,12 @@
+# scratch output (selftest capture etc.)
+third_party/work/
+
+# Python bytecode
+__pycache__/
+
+# captured / received H.264 streams
+*.h264
+
+# --stats-json latency stats
+*stats*.json
+lat*.json
