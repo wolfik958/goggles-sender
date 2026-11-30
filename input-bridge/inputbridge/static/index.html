@@ -1,0 +1,235 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#111">
+<link rel="icon" href="data:,">
+<title>input-bridge</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #888;
+    font: 14px/1.4 system-ui, sans-serif; overflow: hidden;
+    overscroll-behavior: none; touch-action: none; user-select: none;
+    -webkit-user-select: none; -webkit-touch-callout: none; }
+  #pad { position: fixed; inset: 0; touch-action: none; outline: none;
+    display: flex; align-items: center; justify-content: center; }
+  #help { max-width: 18em; text-align: center; opacity: .55; pointer-events: none; }
+  #help b { color: #bbb; font-weight: 600; }
+  .corner { position: fixed; padding: 6px 10px; font: 13px ui-monospace, monospace;
+    background: #0008; border-radius: 6px; pointer-events: none; }
+  #rtt { top: calc(env(safe-area-inset-top) + 8px); right: 8px; color: #7c7; }
+  #rtt.warn { color: #dc6; } #rtt.bad { color: #e66; }
+  #status { top: calc(env(safe-area-inset-top) + 8px); left: 50px; }
+  #fs { position: fixed; top: calc(env(safe-area-inset-top) + 6px); left: 8px;
+    width: 34px; height: 34px; border: 1px solid #444; border-radius: 6px;
+    background: #222; color: #aaa; font-size: 18px; padding: 0; }
+  #kbd { bottom: calc(env(safe-area-inset-bottom) + 8px); left: 8px; color: #999; }
+  body.off #pad { background: #1a0f0f; }
+</style>
+</head>
+<body class="off">
+<div id="pad" tabindex="0">
+  <div id="help">
+    <b>1 finger</b> move · <b>tap</b> click<br>
+    <b>2-finger tap</b> right · <b>3-finger tap</b> middle<br>
+    <b>2-finger drag</b> scroll · <b>hold ~0.3 s, then move</b> drag<br>
+    paired keyboard keys are forwarded
+  </div>
+</div>
+<button id="fs" aria-label="Full screen">⤢</button>
+<div id="status" class="corner">connecting…</div>
+<div id="rtt" class="corner">– ms</div>
+<div id="kbd" class="corner"></div>
+<script>
+"use strict";
+const token = new URLSearchParams(location.search).get("t") || "";
+const $ = (id) => document.getElementById(id);
+const pad = $("pad"), rttEl = $("rtt"), statusEl = $("status"), kbdEl = $("kbd");
+let ws = null, open = false, pingSeq = 0;
+const pingSent = new Map(), rtts = [];
+
+function send(obj) { if (open) ws.send(JSON.stringify(obj)); }
+
+function connect() {
+  ws = new WebSocket(`wss://${location.host}/ws?t=${encodeURIComponent(token)}`);
+  ws.onopen = () => { open = true; retryDelay = 1000; statusEl.textContent = "connected"; document.body.classList.remove("off"); };
+  ws.onclose = (e) => {
+    open = false; document.body.classList.add("off");
+    releaseTouchState();
+    if (e.reason === "replaced") { statusEl.textContent = "taken over by another client"; return; }
+    statusEl.textContent = "disconnected, retrying…";
+    retryOrStop();
+  };
+  ws.onmessage = (ev) => {
+    let m; try { m = JSON.parse(ev.data); } catch { return; }
+    if (m.t === "hello") {
+      mode = m.mode === "touchpad" ? "touchpad" : "mouse";
+      statusEl.textContent = `connected · ${mode}`;
+      if (mode === "touchpad") {
+        $("help").innerHTML = "<b>touchpad mode</b><br>the laptop's touchpad settings apply:<br>" +
+          "tap, 2-finger scroll, pinch, 3/4-finger swipes<br>paired keyboard keys are forwarded";
+        sendGeom();
+      }
+    }
+    else if (m.t === "hap") { if (navigator.vibrate) navigator.vibrate(m.s === "tick" ? 8 : 12); }
+    else if (m.t === "pong") {
+      const t0 = pingSent.get(m.i); if (t0 === undefined) return;
+      pingSent.delete(m.i);
+      lastRtt = performance.now() - t0;
+      rtts.push(lastRtt); if (rtts.length > 200) rtts.shift();  // ~10 s at 20 Hz
+    }
+  };
+}
+
+// A failed WebSocket handshake hides its HTTP status from JS, so ask /check:
+// 403 = this token is no longer valid (daemon restarted) -> stop for good;
+// 204 = transient failure -> retry; network error = daemon down -> back off.
+let retryDelay = 1000, expired = false;
+async function retryOrStop() {
+  if (expired) return;
+  let status = 0;
+  try {
+    const r = await fetch(`/check?t=${encodeURIComponent(token)}`, { cache: "no-store" });
+    status = r.status;
+  } catch { /* daemon unreachable */ }
+  if (status === 403) {
+    expired = true;
+    statusEl.textContent = "token expired";
+    $("help").innerHTML = "<b>token expired — rescan the QR code</b>";
+    rttEl.textContent = "– ms";
+    return;
+  }
+  retryDelay = status === 204 ? 1000 : Math.min(retryDelay * 2, 8000);
+  setTimeout(connect, retryDelay);
+}
+function releaseTouchState() { pendingMoves.clear(); tpLatest = null; }
+
+// 20 Hz pings while visible: measures RTT and keeps the phone's Wi-Fi radio out
+// of power save. Each ping carries the previous RTT so the daemon can log it.
+let lastRtt = null;
+setInterval(() => {
+  if (!open || document.hidden) return;
+  pingSeq++; pingSent.set(pingSeq, performance.now());
+  if (pingSent.size > 100) pingSent.delete(pingSent.keys().next().value);
+  const msg = { t: "ping", i: pingSeq };
+  if (lastRtt !== null) { msg.r = Math.round(lastRtt * 100) / 100; lastRtt = null; }
+  send(msg);
+}, 50);
+setInterval(() => {  // redraw the corner 4x/s, not on every pong
+  if (!rtts.length) return;
+  const s = [...rtts].sort((a, b) => a - b);
+  const pct = (p) => s[Math.max(0, Math.ceil(p / 100 * s.length) - 1)];
+  rttEl.textContent = `${rtts[rtts.length - 1].toFixed(0)} ms · p50 ${pct(50).toFixed(0)} · p95 ${pct(95).toFixed(0)}`;
+  rttEl.className = "corner" + (pct(50) > 60 ? " bad" : pct(50) > 25 ? " warn" : "");
+}, 250);
+
+// --- touches: stream raw, the daemon recognizes gestures --------------------
+// Moves are coalesced to at most one message per animation frame (latest
+// position per finger; the daemon works on absolute positions, so no distance
+// is lost). Starts/ends flush pending moves first to keep the order.
+let mode = "mouse";  // set by the daemon's hello
+
+// Touchpad mode: full snapshots of the fingers on the pad (normalized 0..1);
+// finger down/up go out at once (a quick tap is never lost), moves at most
+// once per animation frame.
+function sendGeom() { send({ t: "g", w: pad.clientWidth, h: pad.clientHeight }); }
+window.addEventListener("resize", () => { if (mode === "touchpad") sendGeom(); });
+let tpLatest = null, tpQueued = false;
+function tpSnapshot(e) {
+  const w = pad.clientWidth, h = pad.clientHeight;
+  return Array.from(e.targetTouches, (t) =>
+    [t.identifier, +(t.clientX / w).toFixed(5), +(t.clientY / h).toFixed(5)]);
+}
+function tpSend(p) { send({ t: "f", ms: performance.now(), p }); }
+function tpTouch(e) {
+  if (e.type === "touchmove") {
+    tpLatest = tpSnapshot(e);
+    if (!tpQueued) {
+      tpQueued = true;
+      requestAnimationFrame(() => { tpQueued = false; if (tpLatest) { tpSend(tpLatest); tpLatest = null; } });
+    }
+  } else {
+    tpLatest = null;            // superseded by this newer snapshot
+    tpSend(tpSnapshot(e));
+    if (e.type === "touchstart") wake();
+  }
+}
+
+const pendingMoves = new Map();
+let pendingMoveTs = 0, rafQueued = false;
+function touchList(e) {
+  return Array.from(e.changedTouches, (t) => [t.identifier, +t.clientX.toFixed(2), +t.clientY.toFixed(2)]);
+}
+function flushMoves() {
+  if (!pendingMoves.size) return;
+  send({ t: "m", ms: pendingMoveTs, p: [...pendingMoves.values()] });
+  pendingMoves.clear();
+}
+pad.addEventListener("touchmove", (e) => {
+  e.preventDefault();
+  if (mode === "touchpad") return tpTouch(e);
+  for (const t of touchList(e)) pendingMoves.set(t[0], t);
+  pendingMoveTs = e.timeStamp;
+  if (!rafQueued) {
+    rafQueued = true;
+    requestAnimationFrame(() => { rafQueued = false; flushMoves(); });
+  }
+}, { passive: false });
+const kinds = { touchstart: "d", touchend: "u", touchcancel: "u" };
+for (const type of Object.keys(kinds)) {
+  pad.addEventListener(type, (e) => {
+    e.preventDefault();
+    if (mode === "touchpad") return tpTouch(e);
+    flushMoves();
+    send({ t: kinds[type], ms: e.timeStamp, p: touchList(e) });
+    if (type === "touchstart") wake();
+  }, { passive: false });
+}
+
+// --- hardware keyboard ----------------------------------------------------
+function mods(e) {
+  return (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) |
+    ((e.altKey || e.getModifierState("AltGraph")) ? 4 : 0) | (e.metaKey ? 8 : 0);
+}
+function onKey(e, down) {
+  e.preventDefault();
+  if (down && e.repeat) return;  // the laptop's compositor does autorepeat
+  if (!e.code || e.code === "Unidentified") return;
+  send({ t: "k", c: e.code, d: down ? 1 : 0, m: mods(e) });
+  kbdEl.textContent = (down ? "↓ " : "↑ ") + e.code;
+}
+window.addEventListener("keydown", (e) => onKey(e, true), { capture: true });
+window.addEventListener("keyup", (e) => onKey(e, false), { capture: true });
+
+// Never leave keys or buttons held on the laptop when the page goes away.
+function releaseAll() { send({ t: "rel" }); }
+window.addEventListener("blur", releaseAll);
+window.addEventListener("pagehide", releaseAll);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) releaseAll(); else wake();
+});
+document.addEventListener("contextmenu", (e) => e.preventDefault());
+
+// --- screen wake lock -------------------------------------------------------
+let lock = null;
+async function wake() {
+  if (lock || !("wakeLock" in navigator) || document.hidden) return;
+  try {
+    lock = await navigator.wakeLock.request("screen");
+    lock.addEventListener("release", () => { lock = null; });
+  } catch (err) { statusEl.textContent = "wake lock: " + err.name; }
+}
+
+$("fs").addEventListener("click", () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen({ navigationUI: "hide" }).catch(() => {});
+  pad.focus();
+});
+
+pad.focus();
+connect();
+wake();
+</script>
+</body>
+</html>
